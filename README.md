@@ -18,7 +18,7 @@
 
 - **Built for devices, not data centres.** Single-threaded epoll loop, bounded buffers, hard limits and timeouts on every connection; no heap growth driven by clients.
 - **Complete HTTP/1.1 where it matters.** Keep-alive, pipelining, chunked requests and responses, `Expect: 100-continue`, `HEAD`/`OPTIONS`, graceful shutdown that drains in-flight responses.
-- **Batteries included, zero dependencies.** Router with `:params` and wildcards, strict JSON, streaming static files with ETags, HTTP Basic auth. Only the C++17 standard library and Linux syscalls.
+- **Batteries included, zero dependencies.** Router with `:params` and wildcards, strict JSON, streaming static files with ETags, HTTP Basic and Bearer token auth. Only the C++17 standard library and Linux syscalls.
 - **Hardened input handling.** Rejects request-smuggling framing, path traversal and symlink escapes; parser is exercised by fuzz-style tests under ASan/UBSan.
 - **Testable without hardware.** The protocol engine is transport-independent; the example panel runs on a simulated device, on real `/proc`+`/sys`, or replays recorded HTTP traffic from a file.
 
@@ -98,6 +98,18 @@ new EventSource("/api/events").addEventListener("telemetry", (e) => console.log(
 | Disconnect | The subscription is released with its connection, including when the client only half-closes |
 | Replay | Missed events are not stored. Read the `Last-Event-ID` request header in the handler if you need to resynchronise |
 
+### Authenticate machines with bearer tokens
+
+```cpp
+// The guards must outlive the router.
+const ehs::BasicAuth people("device", "admin", password);
+const ehs::BearerAuth machines("device", ehs::parse_token_list(token_file_text));
+
+router.use(ehs::require_any({people.middleware({"/health"}), machines.middleware({"/health"})}));
+```
+
+`BearerAuth` alone works the same way through `router.use(machines.middleware())`. Tokens are opaque: there is no expiry, scope or JWT support, and every token grants the same access. To revoke one, remove it from the list and restart. The list format is one token per line, with blank lines and `#` comments ignored. A malformed token or an empty list is an error at start-up. Like Basic auth, bearer tokens cross the network in clear text unless a TLS terminator is in front.
+
 ## Requirements
 
 | Requirement | Version                                          |
@@ -130,6 +142,7 @@ new EventSource("/api/events").addEventListener("telemetry", (e) => console.log(
 | `--no-web`                 | off            | Serve the REST API only                                  |
 | `-c, --config FILE`        | in memory      | Persist configuration (atomic write + rename)            |
 | `-a, --auth USER:PASS`     | off            | HTTP Basic auth on everything except `/api/health`       |
+| `--token-file FILE`        | off            | Accept bearer tokens from `FILE`, alone or next to `--auth` |
 | `--sim`                    | off            | Simulated device instead of `/proc` and `/sys`           |
 | `--proc-root DIR`          | `/proc`        | procfs root for the Linux backend                        |
 | `--sys-root DIR`           | `/sys`         | sysfs root for the Linux backend                         |
@@ -188,7 +201,16 @@ echo 54000 > snap/sys/class/thermal/thermal_zone0/temp
 build/examples/ehs-panel --proc-root snap/proc --sys-root snap/sys --port 8081
 ```
 
-**5. Cross-compile for an ARM64 target**
+**5. Give each script its own token**
+
+```bash
+umask 077
+openssl rand -hex 32 >> /var/lib/ehs/tokens
+./ehs-panel --auth admin:"$PANEL_PASSWORD" --token-file /var/lib/ehs/tokens
+curl -fsS -H "Authorization: Bearer $TOKEN" http://device.local:8080/api/status
+```
+
+**6. Cross-compile for an ARM64 target**
 
 ```bash
 cmake -S . -B build-arm -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake -DCMAKE_BUILD_TYPE=MinSizeRel -DEHS_BUILD_TESTS=OFF
@@ -212,7 +234,7 @@ cmake --install build-arm --prefix out --strip
                   └──────────┬─────────────────────────────────────────────┘
                              │ Request& → Response
                   ┌──────────▼─────────────────────────────────────────────┐
-                  │ ehs::Router: middleware (BasicAuth) → route handlers   │
+                  │ ehs::Router: middleware (auth guards) → route handlers │
                   │   /api/* REST handlers          /* ehs::StaticFiles    │
                   └──────────┬─────────────────────────────────────────────┘
                              │
@@ -260,11 +282,11 @@ bench/run.sh build 10s                                  # wrk benchmarks, see be
 |-------|----------------|
 | `parser` | Framing, chunked bodies, limits, status mapping for 19 malformed inputs |
 | `fuzz` | 20k mutated requests, random fragmentation, random garbage through a Session, JSON mutations, deep nesting |
-| `json`, `router`, `auth`, `static_files` | Building blocks, traversal/symlink escape, ETag/304 |
+| `json`, `router`, `auth`, `static_files` | Building blocks, Basic / Bearer guards, traversal/symlink escape, ETag/304 |
 | `session` | Keep-alive, pipelining order, HEAD, chunked streaming with back-pressure, HTTP/1.0, 100-continue, errors |
 | `sse` | Event framing, field injection, broadcast, queue limit, stream end on close and shutdown |
 | `server` | Real sockets: keep-alive, pipelined chunked upload, 4 MiB slow reader, half-close, 408, idle timeout, 503 limit, graceful shutdown, IPv6, SSE broadcast / disconnect / slow client |
-| `panel`, `panel_replay` | REST API, validation, atomic persistence, procfs/sysfs fixtures, replay file |
+| `panel`, `panel_replay`, `panel_token_*` | REST API, validation, atomic persistence, procfs/sysfs fixtures, replay file, `--token-file` |
 
 CI runs GCC and Clang (Release + Debug), ASan/UBSan, clang-tidy, cppcheck, coverage (gcovr, ≥ 80 % gate) and CodeQL on every push.
 
@@ -299,7 +321,7 @@ Benchmark reference (single core, loopback): **~87k req/s** plain text, **~58k r
 │   ├── router.hpp          Routes, path params, middleware
 │   ├── json.hpp            JSON value, parser, serializer
 │   ├── static_files.hpp    Streaming file handler
-│   └── auth.hpp            Basic auth, Base64
+│   └── auth.hpp            Basic and Bearer auth, Base64
 ├── src/                    Library implementation
 ├── examples/
 │   ├── device_panel/       ehs-panel: REST API, device backends, web UI, replay sample
@@ -324,7 +346,8 @@ Benchmark reference (single core, loopback): **~87k req/s** plain text, **~58k r
 - [ ] Optional TLS via a pluggable transport
 - [x] Server-Sent Events for live telemetry push
 - [ ] Multi-loop mode (`SO_REUSEPORT`) for multi-core targets
-- [ ] Digest / token authentication
+- [x] Bearer token authentication
+- [ ] Digest authentication
 - [ ] libFuzzer harness for continuous fuzzing
 
 ## License
