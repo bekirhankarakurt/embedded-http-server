@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Server-Sent Events: `SseChannel` broadcasts events to subscribed connections with a bounded
+  queue per client, slow-client eviction and heartbeats; `format_sse()` does the framing.
+- `Response::live` for long-lived streamed bodies that are exempt from the idle timeout, and
+  `Server::notify()` to wake the event loop from any thread.
+
 ## [1.0.0] - 2026-11-04
 
 ### Added
