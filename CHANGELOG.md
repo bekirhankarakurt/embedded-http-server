@@ -12,6 +12,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   queue per client, slow-client eviction and heartbeats; `format_sse()` does the framing.
 - `Response::live` for long-lived streamed bodies that are exempt from the idle timeout, and
   `Server::notify()` to wake the event loop from any thread.
+- Bearer token authentication: `BearerAuth` accepts any token from a fixed set,
+  `parse_token_list()` reads one token per line, and `require_any()` combines guards so that
+  Basic and Bearer clients can share the same routes.
+- `ehs-panel --token-file FILE` to accept bearer tokens, alone or together with `--auth`.
 
 ## [1.0.0] - 2026-11-04
 
