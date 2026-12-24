@@ -210,6 +210,22 @@ TEST(session, eof_after_request_flushes_then_closes) {
     CHECK(s.done());
 }
 
+TEST(session, eof_does_not_drop_pipelined_requests) {
+    auto options = quiet_options();
+    options.output_high_water = 1;  // Every response blocks the next request until it is written.
+    Session s(echo, options);
+    s.receive("GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n"
+              "GET /3 HTTP/1.1\r\nHost: x\r\n\r\n");
+    s.receive_eof();
+    const auto out = drain(s);
+    CHECK_EQ(s.requests_handled(), 3U);
+    const auto second = out.find("GET /2 ");
+    REQUIRE(second != std::string::npos);
+    CHECK(out.find("Connection: close") > second);
+    CHECK(out.find("Connection: close") < out.find("GET /3 "));
+    CHECK(s.done());
+}
+
 TEST(session, http_date_format) {
     CHECK_EQ(ehs::http_date(784111777), "Sun, 06 Nov 1994 08:49:37 GMT");
 }
