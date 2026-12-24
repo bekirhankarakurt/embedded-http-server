@@ -72,6 +72,32 @@ int main() {
 
 Link against `ehs::ehs` (`add_subdirectory(embedded-http-server)` + `target_link_libraries(app PRIVATE ehs::ehs)`); see [`examples/hello/main.cpp`](examples/hello/main.cpp).
 
+### Push events to browsers (Server-Sent Events)
+
+```cpp
+ehs::SseChannel events;  // declare before the server; publish() is safe from any thread
+
+router.get("/api/events", [&](ehs::Request&) { return events.subscribe(); });
+
+// From a sensor thread, a timer or another handler:
+events.publish({R"({"cpu_temp_c":54.0})", "telemetry", "42"});  // data, event, id
+server.notify();  // optional: send now instead of on the next 100 ms tick
+```
+
+```js
+new EventSource("/api/events").addEventListener("telemetry", (e) => console.log(JSON.parse(e.data)));
+```
+
+| Topic | Behaviour |
+|-------|-----------|
+| Framing | Multi-line `data` is split into one `data:` line per line; CR, LF and NUL are stripped from `event` and `id` |
+| Slow clients | Each subscriber has a bounded queue (`SseOptions::max_buffered_bytes`, 64 KiB). When it overflows, the queue is discarded and that stream ends; `EventSource` reconnects. Other subscribers are unaffected |
+| Timeouts | A quiet stream is exempt from the idle timeout. A client that stops reading is closed by the write timeout |
+| Heartbeat | A `:` comment after 15 s of silence (`SseOptions::heartbeat`, `0` disables) |
+| Limits | Every stream occupies one of `max_connections`; `SseOptions::max_subscribers` (32) caps a channel, further clients get `503` |
+| Disconnect | The subscription is released with its connection, including when the client only half-closes |
+| Replay | Missed events are not stored. Read the `Last-Event-ID` request header in the handler if you need to resynchronise |
+
 ## Requirements
 
 | Requirement | Version                                          |
@@ -236,7 +262,8 @@ bench/run.sh build 10s                                  # wrk benchmarks, see be
 | `fuzz` | 20k mutated requests, random fragmentation, random garbage through a Session, JSON mutations, deep nesting |
 | `json`, `router`, `auth`, `static_files` | Building blocks, traversal/symlink escape, ETag/304 |
 | `session` | Keep-alive, pipelining order, HEAD, chunked streaming with back-pressure, HTTP/1.0, 100-continue, errors |
-| `server` | Real sockets: keep-alive, pipelined chunked upload, 4 MiB slow reader, half-close, 408, idle timeout, 503 limit, graceful shutdown, IPv6 |
+| `sse` | Event framing, field injection, broadcast, queue limit, stream end on close and shutdown |
+| `server` | Real sockets: keep-alive, pipelined chunked upload, 4 MiB slow reader, half-close, 408, idle timeout, 503 limit, graceful shutdown, IPv6, SSE broadcast / disconnect / slow client |
 | `panel`, `panel_replay` | REST API, validation, atomic persistence, procfs/sysfs fixtures, replay file |
 
 CI runs GCC and Clang (Release + Debug), ASan/UBSan, clang-tidy, cppcheck, coverage (gcovr, ≥ 80 % gate) and CodeQL on every push.
@@ -268,6 +295,7 @@ Benchmark reference (single core, loopback): **~87k req/s** plain text, **~58k r
 │   ├── parser.hpp          Incremental request parser + Limits
 │   ├── session.hpp         Transport-independent connection state machine
 │   ├── server.hpp          epoll server, UniqueFd, ServerStats
+│   ├── sse.hpp             Server-Sent Events channel and framing
 │   ├── router.hpp          Routes, path params, middleware
 │   ├── json.hpp            JSON value, parser, serializer
 │   ├── static_files.hpp    Streaming file handler
@@ -294,7 +322,7 @@ Benchmark reference (single core, loopback): **~87k req/s** plain text, **~58k r
 - [x] Fuzz-style tests, sanitizers, static analysis, coverage, CodeQL
 - [x] Release packages for x86_64 and aarch64
 - [ ] Optional TLS via a pluggable transport
-- [ ] Server-Sent Events for live telemetry push
+- [x] Server-Sent Events for live telemetry push
 - [ ] Multi-loop mode (`SO_REUSEPORT`) for multi-core targets
 - [ ] Digest / token authentication
 - [ ] libFuzzer harness for continuous fuzzing
