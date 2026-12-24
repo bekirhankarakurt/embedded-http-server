@@ -159,7 +159,9 @@ void Session::process() {
 
 void Session::dispatch(Request& request) {
     ++handled_;
-    const bool keep_alive = request.keep_alive() && !finish_requested_ && !eof_ &&
+    // After a half-close, requests that were already received still have to be answered.
+    const bool last_input = eof_ && in_pos_ == in_.size();
+    const bool keep_alive = request.keep_alive() && !finish_requested_ && !last_input &&
                             handled_ < options_->max_requests_per_connection;
     Response response;
     try {
