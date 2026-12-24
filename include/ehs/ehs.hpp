@@ -9,5 +9,6 @@
 #include "ehs/router.hpp"
 #include "ehs/server.hpp"
 #include "ehs/session.hpp"
+#include "ehs/sse.hpp"
 #include "ehs/static_files.hpp"
 #include "ehs/version.hpp"
