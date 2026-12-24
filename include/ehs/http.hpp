@@ -123,6 +123,9 @@ struct Response {
     BodyProducer producer;
     /// Declared size of a streamed body (identity encoding).
     std::optional<std::uint64_t> content_length;
+    /// Marks a long-lived producer that may return an empty string while it has nothing to send.
+    /// The server then polls it every tick and applies no timeout while nothing is queued.
+    bool live{false};
 
     /// Plain response with the given content type.
     [[nodiscard]] static Response text(Status status, std::string body,

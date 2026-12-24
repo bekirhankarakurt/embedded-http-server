@@ -76,6 +76,9 @@ public:
     void run();
     /// Requests a graceful shutdown. Async-signal-safe and thread-safe.
     void stop() noexcept;
+    /// Wakes the event loop so that live streams are polled now instead of on the next tick, e.g.
+    /// after SseChannel::publish(). Async-signal-safe and thread-safe.
+    void notify() noexcept;
     /// Live counters.
     [[nodiscard]] const ServerStats& stats() const noexcept { return stats_; }
 
@@ -91,6 +94,7 @@ private:
     void set_listening(bool enabled);
     void account(Connection& connection);
     void begin_drain();
+    void pump_live_streams(Clock::time_point now);
     void sweep(Clock::time_point now);
 
     Handler handler_;
@@ -103,6 +107,7 @@ private:
     std::uint64_t next_id_{2};
     bool listen_paused_{false};
     bool draining_{false};
+    std::atomic<bool> stop_requested_{false};
     Clock::time_point drain_deadline_;
     ServerStats stats_;
 };

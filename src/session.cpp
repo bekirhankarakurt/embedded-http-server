@@ -66,6 +66,10 @@ void Session::pump() {
 
 void Session::finish_after_current() {
     finish_requested_ = true;
+    if (live_stream()) {
+        finish_live_stream();
+        return;
+    }
     if (!request_in_progress() && !has_pending_output()) {
         closing_ = true;
     }
@@ -223,11 +227,15 @@ void Session::write_response(const Request& request, Response& response, bool ke
         producer_chunked_ = !response.content_length && request.version_minor >= 1;
         producer_remaining_ = response.content_length;
         producer_keep_alive_ = keep_alive;
+        producer_live_ = response.live;
         if (producer_remaining_ && *producer_remaining_ == 0) {
             end_stream();
             return;
         }
         fill_from_producer();
+        if (finish_requested_ && live_stream()) {
+            finish_live_stream();
+        }
         return;
     }
 
@@ -279,6 +287,14 @@ void Session::fill_from_producer() {
         } else {
             out_ += *chunk;
         }
+    }
+}
+
+void Session::finish_live_stream() {
+    producer_keep_alive_ = false;
+    fill_from_producer();
+    if (producer_) {
+        end_stream();
     }
 }
 

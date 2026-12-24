@@ -152,6 +152,11 @@ void Server::listen() {
 }
 
 void Server::stop() noexcept {
+    stop_requested_ = true;
+    notify();
+}
+
+void Server::notify() noexcept {
     const std::uint64_t one = 1;
     const auto written = ::write(wake_fd_.get(), &one, sizeof(one));
     static_cast<void>(written);
@@ -177,7 +182,9 @@ void Server::run() {
                 std::uint64_t value = 0;
                 const auto got = ::read(wake_fd_.get(), &value, sizeof(value));
                 static_cast<void>(got);
-                begin_drain();
+                if (stop_requested_) {
+                    begin_drain();
+                }
             } else if (id == kListenId) {
                 accept_connections();
             } else {
@@ -185,6 +192,7 @@ void Server::run() {
             }
         }
         const auto now = Clock::now();
+        pump_live_streams(now);
         sweep(now);
         if (draining_ && (connections_.empty() || now >= drain_deadline_)) {
             break;
@@ -248,6 +256,11 @@ void Server::handle_event(std::uint64_t id, std::uint32_t events) {
     }
     Connection& connection = *it->second;
     if ((events & (EPOLLERR | EPOLLHUP)) != 0U) {
+        close_connection(id);
+        return;
+    }
+    if ((events & EPOLLRDHUP) != 0U && connection.session.live_stream()) {
+        // Nothing more can be requested on this connection: treat the hang-up as an unsubscribe.
         close_connection(id);
         return;
     }
@@ -319,7 +332,10 @@ void Server::update_interest(Connection& connection) {
     if (connection.session.wants_input() && !connection.peer_closed) {
         wanted |= EPOLLIN | EPOLLRDHUP;
     }
-    if (connection.session.has_pending_output()) {
+    if (connection.session.live_stream()) {
+        wanted |= EPOLLRDHUP;
+    }
+    if (connection.session.has_pending_output() && !connection.session.waiting()) {
         wanted |= EPOLLOUT;
     }
     if (wanted != connection.interest) {
@@ -367,10 +383,33 @@ void Server::begin_drain() {
     }
 }
 
+void Server::pump_live_streams(Clock::time_point now) {
+    std::vector<std::uint64_t> finished;
+    for (auto& [id, connection] : connections_) {
+        if (!connection->session.waiting()) {
+            continue;
+        }
+        connection->last_progress = now;  // The write timeout starts when there is data to send.
+        flush(*connection);
+        account(*connection);
+        if (connection->session.done() || connection->broken) {
+            finished.push_back(id);
+        } else {
+            update_interest(*connection);
+        }
+    }
+    for (const auto id : finished) {
+        close_connection(id);
+    }
+}
+
 void Server::sweep(Clock::time_point now) {
     std::vector<std::uint64_t> expired;
     for (auto& [id, connection] : connections_) {
         Session& session = connection->session;
+        if (session.waiting()) {
+            continue;
+        }
         if (session.has_pending_output()) {
             if (now - connection->last_progress > options_.write_timeout) {
                 expired.push_back(id);
