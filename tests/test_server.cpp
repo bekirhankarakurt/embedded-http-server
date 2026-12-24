@@ -3,6 +3,7 @@
 
 #include "ehs/router.hpp"
 #include "ehs/server.hpp"
+#include "ehs/sse.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -80,10 +81,12 @@ private:
 
 struct RunningServer {
     ehs::Router router;
+    ehs::SseChannel events;
     std::unique_ptr<ehs::Server> server;
     std::thread thread;
 
-    explicit RunningServer(ehs::ServerOptions options = {}) {
+    explicit RunningServer(ehs::ServerOptions options = {}, ehs::SseOptions sse = {}) : events(sse) {
+        router.get("/events", [this](ehs::Request&) { return events.subscribe(); });
         router.get("/hello", [](ehs::Request&) { return ehs::Response::text(ehs::Status::Ok, "hi"); });
         router.post("/echo", [](ehs::Request& r) { return ehs::Response::text(ehs::Status::Ok, r.body); });
         router.get("/big", [](ehs::Request&) {
@@ -104,7 +107,25 @@ struct RunningServer {
     RunningServer(RunningServer&&) = delete;
     RunningServer& operator=(RunningServer&&) = delete;
     [[nodiscard]] std::uint16_t port() const { return server->port(); }
+    void publish(const std::string& data, const std::string& id) {
+        events.publish(ehs::SseEvent{data, "telemetry", id});
+        server->notify();
+    }
 };
+
+constexpr std::string_view kSubscribe = "GET /events HTTP/1.1\r\nHost: t\r\n\r\n";
+
+template <typename Predicate>
+bool eventually(Predicate predicate, std::chrono::milliseconds timeout = 3000ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    return true;
+}
 
 }  // namespace
 
@@ -205,6 +226,114 @@ TEST(server, graceful_shutdown_closes_idle_connections) {
     rs.reset();
     CHECK(std::chrono::steady_clock::now() - start < 1s);
     CHECK(idle.wait_closed(500ms));
+}
+
+TEST(server, sse_broadcast_reaches_all_subscribers) {
+    RunningServer rs;
+    Client a(rs.port());
+    Client b(rs.port());
+    REQUIRE(a.connected() && b.connected());
+    a.send(kSubscribe);
+    b.send(kSubscribe);
+    const auto head = a.read_until("\r\n\r\n");
+    CHECK(head.find("HTTP/1.1 200 OK") == 0);
+    CHECK(head.find("Content-Type: text/event-stream\r\n") != std::string::npos);
+    CHECK(b.read_until("\r\n\r\n").find("200 OK") != std::string::npos);
+    CHECK_EQ(rs.events.subscriber_count(), 2U);
+    for (const std::string id : {"1", "2"}) {
+        rs.publish("temp\n4" + id, id);
+        const auto frame = "event: telemetry\nid: " + id + "\ndata: temp\ndata: 4" + id + "\n\n";
+        CHECK(a.read_until(frame).find(frame) != std::string::npos);
+        CHECK(b.read_until(frame).find(frame) != std::string::npos);
+    }
+}
+
+TEST(server, sse_disconnect_frees_subscription_and_connection_slot) {
+    ehs::ServerOptions options;
+    options.max_connections = 1;
+    RunningServer rs(options);
+    {
+        Client subscriber(rs.port());
+        REQUIRE(subscriber.connected());
+        subscriber.send(kSubscribe);
+        CHECK(subscriber.read_until("\r\n\r\n").find("200 OK") != std::string::npos);
+        CHECK_EQ(rs.events.subscriber_count(), 1U);
+        Client refused(rs.port());
+        CHECK(refused.read_until("\r\n\r\n").find("503") != std::string::npos);
+    }
+    // Nothing is published: the hang-up alone must release everything.
+    CHECK(eventually([&] { return rs.events.subscriber_count() == 0U; }));
+    CHECK(eventually([&] { return rs.server->stats().connections_active.load() == 0U; }));
+    Client next(rs.port());
+    next.send("GET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
+    CHECK(next.read_until("hi").find("200 OK") != std::string::npos);
+}
+
+TEST(server, sse_quiet_stream_outlives_timeouts) {
+    ehs::ServerOptions options;
+    options.idle_timeout = 100ms;
+    options.write_timeout = 100ms;
+    ehs::SseOptions sse;
+    sse.heartbeat = 0ms;
+    RunningServer rs(options, sse);
+    Client c(rs.port());
+    REQUIRE(c.connected());
+    c.send(kSubscribe);
+    CHECK(c.read_until("\r\n\r\n").find("200 OK") != std::string::npos);
+    CHECK(!c.wait_closed(600ms));
+    rs.publish("still here", "1");
+    CHECK(c.read_until("still here").find("still here") != std::string::npos);
+    CHECK_EQ(rs.server->stats().timeouts.load(), 0U);
+}
+
+TEST(server, sse_heartbeat_comment) {
+    ehs::SseOptions sse;
+    sse.heartbeat = 50ms;
+    const RunningServer rs({}, sse);
+    Client c(rs.port());
+    REQUIRE(c.connected());
+    c.send(kSubscribe);
+    CHECK(c.read_until("3\r\n:\n\n\r\n").find("3\r\n:\n\n\r\n") != std::string::npos);
+}
+
+TEST(server, sse_slow_client_is_dropped_without_affecting_others) {
+    ehs::ServerOptions options;
+    options.write_timeout = 1000ms;
+    RunningServer rs(options);
+    Client slow(rs.port());
+    Client healthy(rs.port());
+    REQUIRE(slow.connected() && healthy.connected());
+    slow.send(kSubscribe);
+    healthy.send(kSubscribe);
+    CHECK(healthy.read_until("\r\n\r\n").find("200 OK") != std::string::npos);
+    REQUIRE(eventually([&] { return rs.events.subscriber_count() == 2U; }));
+    // `slow` never reads: the kernel buffers fill first, then the session, then the queue.
+    const std::string payload(32U * 1024U, 'x');
+    bool delivered = true;
+    for (int i = 0; i < 4000 && delivered && rs.events.dropped_subscribers() == 0U; ++i) {
+        const auto tail = "end-" + std::to_string(i);
+        rs.publish(payload + tail, std::to_string(i));
+        delivered = healthy.read_until(tail + "\n\n").find(tail) != std::string::npos;
+    }
+    CHECK(delivered);
+    CHECK_EQ(rs.events.dropped_subscribers(), 1U);
+    CHECK_EQ(rs.events.subscriber_count(), 1U);
+    CHECK(eventually([&] { return rs.server->stats().connections_active.load() == 1U; }));
+    rs.publish("after", "last");
+    CHECK(healthy.read_until("data: after\n\n").find("data: after") != std::string::npos);
+}
+
+TEST(server, sse_stream_ends_on_graceful_shutdown) {
+    auto rs = std::make_unique<RunningServer>();
+    Client c(rs->port());
+    REQUIRE(c.connected());
+    c.send(kSubscribe);
+    CHECK(c.read_until("\r\n\r\n").find("200 OK") != std::string::npos);
+    const auto start = std::chrono::steady_clock::now();
+    rs.reset();
+    CHECK(std::chrono::steady_clock::now() - start < 1s);
+    CHECK_EQ(c.read_until("0\r\n\r\n"), "0\r\n\r\n");
+    CHECK(c.wait_closed(500ms));
 }
 
 TEST(server, invalid_bind_address_throws) {
