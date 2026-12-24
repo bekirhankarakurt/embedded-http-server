@@ -26,9 +26,11 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -50,6 +52,7 @@ struct Options {
     std::filesystem::path proc_root{"/proc"};
     std::filesystem::path sys_root{"/sys"};
     std::optional<std::string> credentials;
+    std::filesystem::path token_file;
     bool simulate{false};
     bool quiet{false};
     bool no_web{false};
@@ -69,6 +72,8 @@ Options:
       --no-web              Serve the REST API only
   -c, --config FILE         Persist configuration to FILE (default: in memory)
   -a, --auth USER:PASS      Require HTTP Basic auth (except /api/health)
+      --token-file FILE     Accept bearer tokens listed in FILE, one per line
+                            (alone or in addition to --auth)
       --sim                 Use the simulated device instead of /proc and /sys
       --proc-root DIR       procfs root for the Linux backend (default /proc)
       --sys-root DIR        sysfs root for the Linux backend (default /sys)
@@ -155,6 +160,12 @@ template <typename T>
                 return 2;
             }
             options.credentials = std::string(v);
+        } else if (arg == "--token-file") {
+            if (!take() || v.empty()) {
+                std::cerr << "ehs-panel: --token-file expects a file name\n";
+                return 2;
+            }
+            options.token_file = std::string(v);
         } else if (arg == "--proc-root") {
             if (!take()) {
                 return 2;
@@ -203,6 +214,22 @@ template <typename T>
     return std::string(buf.data(), n);
 }
 
+[[nodiscard]] std::vector<std::string> load_tokens(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("cannot open token file " + file.string());
+    }
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (in.bad()) {
+        throw std::runtime_error("cannot read token file " + file.string());
+    }
+    auto tokens = ehs::parse_token_list(text);
+    if (tokens.empty()) {
+        throw std::runtime_error("no tokens in " + file.string());
+    }
+    return tokens;
+}
+
 // Feeds a recorded request stream through a Session exactly like the socket server does.
 int run_replay(const ehs::Handler& handler, const std::filesystem::path& file) {
     std::ifstream in(file, std::ios::binary);
@@ -249,13 +276,25 @@ int run(const Options& options) {
                                                                                      : options.web_root);
     }
 
-    std::unique_ptr<ehs::BasicAuth> auth;
+    std::unique_ptr<ehs::BasicAuth> basic_auth;
+    std::unique_ptr<ehs::BearerAuth> bearer_auth;
+    std::vector<ehs::Middleware> guards;
+    std::string auth_label;
     ehs::Router router;
     if (options.credentials) {
         const auto colon = options.credentials->find(':');
-        auth = std::make_unique<ehs::BasicAuth>("ehs-panel", options.credentials->substr(0, colon),
-                                                options.credentials->substr(colon + 1));
-        router.use(auth->middleware({"/api/health"}));
+        basic_auth = std::make_unique<ehs::BasicAuth>("ehs-panel", options.credentials->substr(0, colon),
+                                                      options.credentials->substr(colon + 1));
+        guards.push_back(basic_auth->middleware({"/api/health"}));
+        auth_label += ", basic auth";
+    }
+    if (!options.token_file.empty()) {
+        bearer_auth = std::make_unique<ehs::BearerAuth>("ehs-panel", load_tokens(options.token_file));
+        guards.push_back(bearer_auth->middleware({"/api/health"}));
+        auth_label += ", bearer tokens";
+    }
+    if (!guards.empty()) {
+        router.use(ehs::require_any(std::move(guards)));
     }
 
     ehs::ServerOptions server_options;
@@ -300,7 +339,7 @@ int run(const Options& options) {
 
     static_cast<void>(std::fprintf(stderr, "ehs-panel %s listening on http://%s:%u (device: %s%s)\n",
                  std::string(ehs::kVersion).c_str(), options.bind.c_str(), static_cast<unsigned>(server.port()),
-                 std::string(device->kind()).c_str(), auth ? ", basic auth" : ""));
+                 std::string(device->kind()).c_str(), auth_label.c_str()));
     server.run();
     g_server.store(nullptr);
     static_cast<void>(std::fprintf(stderr, "ehs-panel stopped after %llu requests\n",
