@@ -1,6 +1,7 @@
 // Integration tests: real sockets against a Server running on an ephemeral port.
 #include "test.hpp"
 
+#include "ehs/auth.hpp"
 #include "ehs/router.hpp"
 #include "ehs/server.hpp"
 #include "ehs/sse.hpp"
@@ -15,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -85,7 +87,11 @@ struct RunningServer {
     std::unique_ptr<ehs::Server> server;
     std::thread thread;
 
-    explicit RunningServer(ehs::ServerOptions options = {}, ehs::SseOptions sse = {}) : events(sse) {
+    explicit RunningServer(ehs::ServerOptions options = {}, ehs::SseOptions sse = {}, ehs::Middleware guard = {})
+        : events(sse) {
+        if (guard) {
+            router.use(std::move(guard));
+        }
         router.get("/events", [this](ehs::Request&) { return events.subscribe(); });
         router.get("/hello", [](ehs::Request&) { return ehs::Response::text(ehs::Status::Ok, "hi"); });
         router.post("/echo", [](ehs::Request& r) { return ehs::Response::text(ehs::Status::Ok, r.body); });
@@ -176,6 +182,32 @@ TEST(server, half_close_still_gets_response) {
     const auto res = c.read_until("hi");
     CHECK(res.find("200 OK") != std::string::npos);
     CHECK(c.wait_closed());
+}
+
+TEST(server, bearer_auth_over_socket) {
+    const ehs::BearerAuth auth("device", {"token-one", "token-two"});
+    const RunningServer rs({}, {}, auth.middleware());
+    Client c(rs.port());
+    REQUIRE(c.connected());
+
+    c.send("GET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
+    const auto missing = c.read_until("}");
+    CHECK_EQ(missing.find("HTTP/1.1 401 Unauthorized\r\n"), 0U);
+    CHECK(missing.find("WWW-Authenticate: Bearer realm=\"device\"\r\n") != std::string::npos);
+
+    c.send("GET /hello HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer token-on\r\n\r\n");
+    const auto wrong = c.read_until("}");
+    CHECK_EQ(wrong.find("HTTP/1.1 401 Unauthorized\r\n"), 0U);
+    CHECK(wrong.find("error=\"invalid_token\"") != std::string::npos);
+
+    // The refused connection stays usable, and a token split across writes is still accepted.
+    c.send("GET /hello HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer token");
+    std::this_thread::sleep_for(20ms);
+    c.send("-two\r\n\r\n");
+    const auto accepted = c.read_until("\r\n\r\nhi");
+    CHECK_EQ(accepted.find("HTTP/1.1 200 OK\r\n"), 0U);
+    CHECK(accepted.find("\r\n\r\nhi") != std::string::npos);
+    CHECK_EQ(rs.server->stats().connections_accepted.load(), 1U);
 }
 
 TEST(server, request_timeout_sends_408) {
