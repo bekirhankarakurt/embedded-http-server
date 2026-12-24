@@ -16,6 +16,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `parse_token_list()` reads one token per line, and `require_any()` combines guards so that
   Basic and Bearer clients can share the same routes.
 - `ehs-panel --token-file FILE` to accept bearer tokens, alone or together with `--auth`.
+- libFuzzer target for the request parser and session (`EHS_BUILD_FUZZERS`, off by default) with a
+  seed corpus, and a 60-second CI job that uploads any crashing input.
+
+### Fixed
+
+- Pipelined requests that were already received are all answered when the client half-closes while
+  output is pending. Previously only the next one was answered and the rest were dropped, which
+  also affected `ehs-panel --replay`.
+- `Expect: 100-continue` in an HTTP/1.0 request no longer triggers an interim response.
 
 ## [1.0.0] - 2026-11-04
 

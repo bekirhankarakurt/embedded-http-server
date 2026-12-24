@@ -19,7 +19,7 @@
 - **Built for devices, not data centres.** Single-threaded epoll loop, bounded buffers, hard limits and timeouts on every connection; no heap growth driven by clients.
 - **Complete HTTP/1.1 where it matters.** Keep-alive, pipelining, chunked requests and responses, `Expect: 100-continue`, `HEAD`/`OPTIONS`, graceful shutdown that drains in-flight responses.
 - **Batteries included, zero dependencies.** Router with `:params` and wildcards, strict JSON, streaming static files with ETags, HTTP Basic and Bearer token auth. Only the C++17 standard library and Linux syscalls.
-- **Hardened input handling.** Rejects request-smuggling framing, path traversal and symlink escapes; parser is exercised by fuzz-style tests under ASan/UBSan.
+- **Hardened input handling.** Rejects request-smuggling framing, path traversal and symlink escapes; parser and session are fuzzed with libFuzzer under ASan/UBSan.
 - **Testable without hardware.** The protocol engine is transport-independent; the example panel runs on a simulated device, on real `/proc`+`/sys`, or replays recorded HTTP traffic from a file.
 
 ## Demo
@@ -128,6 +128,7 @@ router.use(ehs::require_any({people.middleware({"/health"}), machines.middleware
 | `EHS_WARNINGS_AS_ERRORS`  | `OFF`   | Add `-Werror` (enabled in CI)                 |
 | `EHS_SANITIZE`            | `OFF`   | AddressSanitizer + UndefinedBehaviorSanitizer |
 | `EHS_COVERAGE`            | `OFF`   | `--coverage` instrumentation for gcovr        |
+| `EHS_BUILD_FUZZERS`       | `OFF`   | libFuzzer target with ASan + UBSan (Clang only) |
 | `CMAKE_TOOLCHAIN_FILE`    | –       | `cmake/aarch64-linux-gnu.cmake` for ARM64     |
 
 ## Usage
@@ -285,10 +286,22 @@ bench/run.sh build 10s                                  # wrk benchmarks, see be
 | `json`, `router`, `auth`, `static_files` | Building blocks, Basic / Bearer guards, traversal/symlink escape, ETag/304 |
 | `session` | Keep-alive, pipelining order, HEAD, chunked streaming with back-pressure, HTTP/1.0, 100-continue, errors |
 | `sse` | Event framing, field injection, broadcast, queue limit, stream end on close and shutdown |
-| `server` | Real sockets: keep-alive, pipelined chunked upload, 4 MiB slow reader, half-close, 408, idle timeout, 503 limit, graceful shutdown, IPv6, SSE broadcast / disconnect / slow client |
+| `server` | Real sockets: keep-alive, pipelined chunked upload, 4 MiB slow reader, half-close, 408, idle timeout, 503 limit, graceful shutdown, IPv6, SSE broadcast / disconnect / slow client, bearer auth |
 | `panel`, `panel_replay`, `panel_token_*` | REST API, validation, atomic persistence, procfs/sysfs fixtures, replay file, `--token-file` |
 
-CI runs GCC and Clang (Release + Debug), ASan/UBSan, clang-tidy, cppcheck, coverage (gcovr, ≥ 80 % gate) and CodeQL on every push.
+### Fuzzing
+
+```bash
+cmake -S . -B build-fuzz -DCMAKE_CXX_COMPILER=clang++ -DEHS_BUILD_FUZZERS=ON -DEHS_BUILD_TESTS=OFF -DEHS_BUILD_EXAMPLES=OFF
+cmake --build build-fuzz -j
+mkdir -p build-fuzz/corpus
+build-fuzz/fuzz/ehs_fuzz_request build-fuzz/corpus fuzz/corpus -dict=fuzz/http.dict -max_len=2048 -max_total_time=60
+build-fuzz/fuzz/ehs_fuzz_request crash-<hash>           # reproduce a finding
+```
+
+[`fuzz/fuzz_request.cpp`](fuzz/fuzz_request.cpp) feeds each input to `RequestParser` and `Session` whole, byte by byte and in random fragments, and aborts if the requests, errors or responses differ. It also checks that a slow reader or an early half-close loses no request. The epoll loop, JSON parser and static file handler are not covered by this target. CI fuzzes for 60 seconds per run and keeps a crashing input as the `fuzz-crashes` artifact; that is a smoke test, not a long campaign.
+
+CI runs GCC and Clang (Release + Debug), ASan/UBSan, libFuzzer, clang-tidy, cppcheck, coverage (gcovr, ≥ 80 % gate) and CodeQL on every push.
 
 Benchmark reference (single core, loopback): **~87k req/s** plain text, **~58k req/s** JSON, p99 < 2 ms at 64 connections. Details in [bench/README.md](bench/README.md).
 
@@ -327,6 +340,7 @@ Benchmark reference (single core, loopback): **~87k req/s** plain text, **~58k r
 │   ├── device_panel/       ehs-panel: REST API, device backends, web UI, replay sample
 │   └── hello/              ehs-hello: minimal server, benchmark target
 ├── tests/                  Dependency-free test harness and suites (CTest)
+├── fuzz/                   libFuzzer target, dictionary and seed corpus
 ├── bench/                  wrk scripts and reference results
 ├── cmake/                  aarch64 cross toolchain
 ├── docs/                   demo.tape / demo.gif
@@ -348,7 +362,7 @@ Benchmark reference (single core, loopback): **~87k req/s** plain text, **~58k r
 - [ ] Multi-loop mode (`SO_REUSEPORT`) for multi-core targets
 - [x] Bearer token authentication
 - [ ] Digest authentication
-- [ ] libFuzzer harness for continuous fuzzing
+- [x] libFuzzer harness for the request parser and session
 
 ## License
 
