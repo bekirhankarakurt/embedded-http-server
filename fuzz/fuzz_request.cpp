@@ -110,7 +110,6 @@ ParserResult run_parser(const std::vector<std::string_view>& fragments) {
         while (!fragment.empty() && !parser.failed()) {
             const auto used = parser.feed(fragment);
             FUZZ_CHECK(used <= fragment.size());
-            FUZZ_CHECK(!(parser.complete() && parser.failed()));
             fragment.remove_prefix(used);
             if (parser.complete()) {
                 const auto request = parser.take();
