@@ -1,0 +1,3 @@
+GET /a%20b?a=%41&b=2 HTTP/1.1
+Host: a
+

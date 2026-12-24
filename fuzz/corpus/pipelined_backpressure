@@ -1,0 +1,12 @@
+GET /stream HTTP/1.1
+Host: a
+
+GET /big HTTP/1.1
+Host: a
+
+GET /throw HTTP/1.1
+Host: a
+
+GET /a HTTP/1.1
+Host: a
+

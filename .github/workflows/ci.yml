@@ -70,6 +70,36 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build --output-on-failure
 
+  fuzz:
+    name: libFuzzer (60 s)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_CXX_COMPILER=clang++
+          -DEHS_BUILD_FUZZERS=ON
+          -DEHS_BUILD_TESTS=OFF
+          -DEHS_BUILD_EXAMPLES=OFF
+          -DEHS_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build -j
+      - name: Fuzz
+        run: |
+          mkdir -p build/corpus build/crashes
+          build/fuzz/ehs_fuzz_request build/corpus fuzz/corpus \
+            -dict=fuzz/http.dict -max_len=2048 -max_total_time=60 -timeout=10 \
+            -print_final_stats=1 -artifact_prefix=build/crashes/
+      - name: Upload crashing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-crashes
+          path: build/crashes/
+          if-no-files-found: ignore
+
   static-analysis:
     name: clang-tidy + cppcheck
     runs-on: ubuntu-24.04
@@ -93,7 +123,7 @@ jobs:
           --suppress=constParameterReference
           --suppress=knownConditionTrueFalse:tests/test_main.cpp
           -I include -I build/generated
-          src examples tests
+          src examples tests fuzz
 
   coverage:
     name: Coverage
