@@ -39,7 +39,7 @@ public:
     void pump();
     /// Signals that the peer will send no more data.
     void receive_eof();
-    /// Requests "Connection: close" on the next response (graceful shutdown).
+    /// Requests "Connection: close" on the next response and ends a live stream (graceful shutdown).
     void finish_after_current();
 
     /// Bytes ready to be written to the peer.
@@ -51,6 +51,10 @@ public:
     [[nodiscard]] bool wants_input() const noexcept;
     /// Whether output is pending or a streaming body still has data.
     [[nodiscard]] bool has_pending_output() const noexcept;
+    /// True while a live response (Response::live) is being streamed.
+    [[nodiscard]] bool live_stream() const noexcept { return producer_live_ && producer_; }
+    /// True when a live stream has nothing to send at the moment; call pump() to poll it.
+    [[nodiscard]] bool waiting() const noexcept { return live_stream() && buffered_output() == 0; }
     /// True once the connection must be closed (after pending output is flushed).
     [[nodiscard]] bool closing() const noexcept { return closing_; }
     /// True when everything is flushed and the connection should be closed now.
@@ -70,6 +74,7 @@ private:
     void write_head(const Response& response, std::string_view framing, bool keep_alive);
     void fill_from_producer();
     void end_stream();
+    void finish_live_stream();
     [[nodiscard]] std::size_t buffered_output() const noexcept { return out_.size() - out_pos_; }
 
     const Handler* handler_;
@@ -82,6 +87,7 @@ private:
     BodyProducer producer_;
     bool producer_chunked_{false};
     bool producer_keep_alive_{false};
+    bool producer_live_{false};
     std::optional<std::uint64_t> producer_remaining_;
     bool continue_sent_{false};
     bool closing_{false};
