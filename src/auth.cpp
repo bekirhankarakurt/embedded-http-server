@@ -1,7 +1,10 @@
 #include "ehs/auth.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
 
 namespace ehs {
@@ -28,6 +31,32 @@ constexpr std::string_view kAlphabet =
         return 63;
     }
     return -1;
+}
+
+[[nodiscard]] std::string_view trim(std::string_view s) noexcept {
+    constexpr std::string_view kBlank = " \t\r";
+    const auto first = s.find_first_not_of(kBlank);
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    return s.substr(first, s.find_last_not_of(kBlank) - first + 1);
+}
+
+// b64token = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="
+[[nodiscard]] bool is_token(std::string_view s) noexcept {
+    constexpr std::string_view kExtra = "-._~";
+    while (!s.empty() && s.back() == '=') {
+        s.remove_suffix(1);
+    }
+    return !s.empty() && std::all_of(s.begin(), s.end(), [kExtra](char c) {
+        return decode_char(c) >= 0 || kExtra.find(c) != std::string_view::npos;
+    });
+}
+
+[[nodiscard]] bool is_public(const Request& request, const std::vector<std::string>& prefixes) {
+    return std::any_of(prefixes.begin(), prefixes.end(), [&request](const std::string& prefix) {
+        return request.path.compare(0, prefix.size(), prefix) == 0;
+    });
 }
 
 }  // namespace
@@ -154,15 +183,120 @@ Response BasicAuth::challenge() const {
 
 Middleware BasicAuth::middleware(std::vector<std::string> public_prefixes) const {
     return [this, prefixes = std::move(public_prefixes)](Request& request) -> std::optional<Response> {
-        for (const auto& prefix : prefixes) {
-            if (request.path.compare(0, prefix.size(), prefix) == 0) {
-                return std::nullopt;
-            }
-        }
-        if (authorized(request)) {
+        if (is_public(request, prefixes) || authorized(request)) {
             return std::nullopt;
         }
         return challenge();
+    };
+}
+
+std::optional<std::string_view> parse_bearer_auth(std::string_view header_value) noexcept {
+    constexpr std::string_view kScheme = "Bearer";
+    if (header_value.size() <= kScheme.size() || !iequals(header_value.substr(0, kScheme.size()), kScheme) ||
+        header_value[kScheme.size()] != ' ') {
+        return std::nullopt;
+    }
+    auto token = header_value.substr(kScheme.size() + 1);
+    while (!token.empty() && token.front() == ' ') {
+        token.remove_prefix(1);
+    }
+    if (!is_token(token)) {
+        return std::nullopt;
+    }
+    return token;
+}
+
+std::vector<std::string> parse_token_list(std::string_view text) {
+    std::vector<std::string> tokens;
+    std::size_t line_number = 0;
+    while (!text.empty()) {
+        ++line_number;
+        const auto newline = text.find('\n');
+        const auto line = trim(text.substr(0, newline));
+        text.remove_prefix(newline == std::string_view::npos ? text.size() : newline + 1);
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        if (!is_token(line)) {
+            throw std::invalid_argument("malformed bearer token on line " + std::to_string(line_number));
+        }
+        tokens.emplace_back(line);
+    }
+    return tokens;
+}
+
+BearerAuth::BearerAuth(std::string realm, std::vector<std::string> tokens)
+    : realm_(std::move(realm)), tokens_(std::move(tokens)) {
+    if (tokens_.empty()) {
+        throw std::invalid_argument("bearer auth needs at least one token");
+    }
+    if (!std::all_of(tokens_.begin(), tokens_.end(), [](const std::string& t) { return is_token(t); })) {
+        throw std::invalid_argument("malformed bearer token");
+    }
+}
+
+bool BearerAuth::authorized(const Request& request) const {
+    const auto count = std::count_if(request.headers.begin(), request.headers.end(), [](const Header& h) {
+        return iequals(h.name, "Authorization");
+    });
+    if (count != 1) {
+        return false;
+    }
+    const auto token = parse_bearer_auth(request.headers.get("Authorization").value_or(std::string_view{}));
+    if (!token) {
+        return false;
+    }
+    bool match = false;
+    for (const auto& candidate : tokens_) {
+        const bool equal = constant_time_equals(*token, candidate);
+        match = match || equal;
+    }
+    return match;
+}
+
+Response BearerAuth::challenge(const Request& request) const {
+    std::string value = "Bearer realm=\"" + realm_ + "\"";
+    const auto header = request.headers.get("Authorization");
+    if (header && parse_bearer_auth(*header)) {
+        value += ", error=\"invalid_token\"";
+    }
+    auto response = Response::error(Status::Unauthorized);
+    response.headers.set("WWW-Authenticate", std::move(value));
+    return response;
+}
+
+Middleware BearerAuth::middleware(std::vector<std::string> public_prefixes) const {
+    return [this, prefixes = std::move(public_prefixes)](Request& request) -> std::optional<Response> {
+        if (is_public(request, prefixes) || authorized(request)) {
+            return std::nullopt;
+        }
+        return challenge(request);
+    };
+}
+
+Middleware require_any(std::vector<Middleware> guards) {
+    if (guards.empty() ||
+        std::any_of(guards.begin(), guards.end(), [](const Middleware& guard) { return !guard; })) {
+        throw std::invalid_argument("require_any needs at least one guard and no empty ones");
+    }
+    return [guards = std::move(guards)](Request& request) -> std::optional<Response> {
+        std::optional<Response> denied;
+        for (const auto& guard : guards) {
+            auto response = guard(request);
+            if (!response) {
+                return std::nullopt;
+            }
+            if (!denied) {
+                denied = std::move(response);
+                continue;
+            }
+            for (const auto& header : response->headers) {
+                if (iequals(header.name, "WWW-Authenticate")) {
+                    denied->headers.add(header.name, header.value);
+                }
+            }
+        }
+        return denied;
     };
 }
 

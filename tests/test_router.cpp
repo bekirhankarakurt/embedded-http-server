@@ -3,8 +3,12 @@
 #include "ehs/auth.hpp"
 #include "ehs/router.hpp"
 
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 using ehs::Method;
 using ehs::Request;
@@ -23,6 +27,22 @@ Request make(Method method, std::string target) {
 }
 
 Response ok(std::string body) { return Response::text(Status::Ok, std::move(body)); }
+
+Request with_auth(std::string value) {
+    auto r = make(Method::Get, "/private");
+    r.headers.add("Authorization", std::move(value));
+    return r;
+}
+
+template <typename F>
+std::string invalid_argument_message(F&& f) {
+    try {
+        std::forward<F>(f)();
+    } catch (const std::invalid_argument& e) {
+        return e.what();
+    }
+    return {};
+}
 
 }  // namespace
 
@@ -165,4 +185,109 @@ TEST(auth, middleware_protects_routes) {
 
     auto open = make(Method::Get, "/public/x");
     CHECK_EQ(router.handle(open).body, "in");
+}
+
+TEST(auth, bearer_header_parsing) {
+    CHECK_EQ(ehs::parse_bearer_auth("Bearer aZ09-._~+/==").value_or("?"), "aZ09-._~+/==");
+    CHECK_EQ(ehs::parse_bearer_auth("bEARER   abc").value_or("?"), "abc");
+    for (const std::string_view bad : {"", "Bearer", "Bearer ", "Bearer    ", "Bearerabc", "Bearer\tabc", "Basic abc",
+                                       "Bearer ==", "Bearer a=b", "Bearer a b", "Bearer abc ", "Bearer a,b",
+                                       "Bearer \"abc\"", "Bearer t\xC3\xB6ken"}) {
+        CHECK(!ehs::parse_bearer_auth(bad).has_value());
+    }
+    CHECK(!ehs::parse_bearer_auth(std::string_view("Bearer a\0b", 10)).has_value());
+}
+
+TEST(auth, token_list_parsing) {
+    const auto tokens = ehs::parse_token_list("# provisioning\r\nalpha\r\n\n  \t\n  beta==\t\n#gamma\ndelta");
+    REQUIRE(tokens.size() == 3);
+    CHECK_EQ(tokens[0], "alpha");
+    CHECK_EQ(tokens[1], "beta==");
+    CHECK_EQ(tokens[2], "delta");
+    CHECK(ehs::parse_token_list("").empty());
+    CHECK(ehs::parse_token_list("\n# only a comment\n").empty());
+
+    const auto message = invalid_argument_message([] {
+        static_cast<void>(ehs::parse_token_list("good\n\nsecret value\n"));
+    });
+    CHECK(message.find("line 3") != std::string::npos);
+    CHECK(message.find("secret") == std::string::npos);
+}
+
+TEST(auth, bearer_rejects_bad_configuration) {
+    const auto construct = [](std::vector<std::string> tokens) {
+        return invalid_argument_message([&tokens] { const ehs::BearerAuth auth("dev", std::move(tokens)); });
+    };
+    CHECK(!construct({}).empty());
+    CHECK(!construct({""}).empty());
+    CHECK(!construct({"good", "not good"}).empty());
+    CHECK(construct({"good"}).empty());
+}
+
+TEST(auth, bearer_middleware_protects_routes) {
+    const ehs::BearerAuth auth("dev", {"first-token", "second-token"});
+    Router router;
+    router.use(auth.middleware({"/public"}));
+    router.get("/*", [](Request&) { return ok("in"); });
+
+    auto anon = make(Method::Get, "/private");
+    const auto denied = router.handle(anon);
+    CHECK_EQ(ehs::code(denied.status), 401);
+    CHECK_EQ(denied.headers.get("WWW-Authenticate").value_or(""), "Bearer realm=\"dev\"");
+
+    for (const char* value : {"Bearer first-token", "bearer second-token"}) {
+        auto good = with_auth(value);
+        CHECK_EQ(router.handle(good).body, "in");
+    }
+    for (const char* value : {"Bearer first-toke", "Bearer first-token2", "Bearer third-token", "Bearer FIRST-TOKEN"}) {
+        auto wrong = with_auth(value);
+        const auto response = router.handle(wrong);
+        CHECK_EQ(ehs::code(response.status), 401);
+        CHECK_EQ(response.headers.get("WWW-Authenticate").value_or(""),
+                 "Bearer realm=\"dev\", error=\"invalid_token\"");
+    }
+
+    auto open = make(Method::Get, "/public/x");
+    CHECK_EQ(router.handle(open).body, "in");
+}
+
+TEST(auth, bearer_rejects_repeated_authorization) {
+    const ehs::BearerAuth auth("dev", {"token"});
+    auto request = with_auth("Bearer token");
+    CHECK(auth.authorized(request));
+    request.headers.add("authorization", "Bearer token");
+    CHECK(!auth.authorized(request));
+}
+
+TEST(auth, require_any_accepts_either_scheme) {
+    const ehs::BasicAuth basic("dev", "admin", "secret");
+    const ehs::BearerAuth bearer("dev", {"token"});
+    Router router;
+    router.use(ehs::require_any({basic.middleware(), bearer.middleware()}));
+    router.get("/*", [](Request&) { return ok("in"); });
+
+    auto by_password = with_auth("Basic " + ehs::base64_encode("admin:secret"));
+    CHECK_EQ(router.handle(by_password).body, "in");
+    auto by_token = with_auth("Bearer token");
+    CHECK_EQ(router.handle(by_token).body, "in");
+
+    auto anon = make(Method::Get, "/private");
+    const auto denied = router.handle(anon);
+    CHECK_EQ(ehs::code(denied.status), 401);
+    std::vector<std::string> challenges;
+    for (const auto& header : denied.headers) {
+        if (header.name == "WWW-Authenticate") {
+            challenges.push_back(header.value);
+        }
+    }
+    REQUIRE(challenges.size() == 2);
+    CHECK_EQ(challenges[0], "Basic realm=\"dev\", charset=\"UTF-8\"");
+    CHECK_EQ(challenges[1], "Bearer realm=\"dev\"");
+}
+
+TEST(auth, require_any_rejects_missing_guards) {
+    CHECK(!invalid_argument_message([] { static_cast<void>(ehs::require_any({})); }).empty());
+    CHECK(!invalid_argument_message([] {
+        static_cast<void>(ehs::require_any(std::vector<ehs::Middleware>(1)));
+    }).empty());
 }
