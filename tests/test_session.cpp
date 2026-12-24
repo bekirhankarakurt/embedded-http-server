@@ -210,6 +210,16 @@ TEST(session, eof_after_request_flushes_then_closes) {
     CHECK(s.done());
 }
 
+TEST(session, http10_never_gets_100_continue) {
+    const auto options = quiet_options();
+    Session s(echo, options);
+    s.receive("POST /up HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n");
+    CHECK(s.output().empty());
+    s.receive("abc");
+    CHECK_EQ(drain(s).find("HTTP/1.1 200 OK"), 0U);
+    CHECK(s.done());
+}
+
 TEST(session, eof_does_not_drop_pipelined_requests) {
     auto options = quiet_options();
     options.output_high_water = 1;  // Every response blocks the next request until it is written.

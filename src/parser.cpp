@@ -318,7 +318,8 @@ void RequestParser::finish_headers() {
     }
 
     if (const auto expect = request_.headers.get("Expect")) {
-        expect_continue_ = iequals(*expect, "100-continue");
+        // RFC 9110, 10.1.1: HTTP/1.0 clients do not understand interim responses.
+        expect_continue_ = request_.version_minor >= 1 && iequals(*expect, "100-continue");
     }
 
     if (transfer_encodings > 0) {
