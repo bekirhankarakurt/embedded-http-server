@@ -51,6 +51,7 @@ add_library(ehs
     src/router.cpp
     src/server.cpp
     src/session.cpp
+    src/sse.cpp
     src/static_files.cpp)
 add_library(ehs::ehs ALIAS ehs)
 target_include_directories(ehs PUBLIC
