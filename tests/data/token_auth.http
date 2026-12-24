@@ -1,0 +1,15 @@
+GET /api/health HTTP/1.1
+Host: device.local
+
+GET /api/config/hostname HTTP/1.1
+Host: device.local
+
+GET /api/config/hostname HTTP/1.1
+Host: device.local
+Authorization: Bearer wrong-token
+
+GET /api/config/hostname HTTP/1.1
+Host: device.local
+Authorization: Bearer example-monitoring-token
+Connection: close
+
